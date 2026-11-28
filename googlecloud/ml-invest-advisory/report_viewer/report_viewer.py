@@ -23,7 +23,11 @@ Routes:
   GET  /                            the tab UI (static/index.html)
   GET  /favicon.svg                 the browser-tab icon (static/favicon.svg)
   GET  /api/reports                 JSON: signed-in user and the reports grouped into tabs
+  GET  /api/debug                   JSON for the page's "Stats for nerds" panel: build, server, network and session
+                                    details (signed-in users only; see debug_info)
   GET  /reports/<portfolio>/<file>  one report's HTML
+Every response carries the version in the VERSION file twice: Server: ReportViewer/<version>, and
+X-Report-Viewer-Version: <version>, which a reverse proxy such as nginx passes through (it replaces Server).
   GET  /auth/login                  starts Google sign-in; ?popup=1 for a popup window, whose callback page tells
                                     the viewer's tabs (BroadcastChannel) and closes instead of redirecting
   GET  /auth/callback               Google's redirect back (the OAuth client's authorized redirect URI)
@@ -44,6 +48,11 @@ Configuration (environment variables):
   GCS_PREFIX          default reports/
   HOST                listen address, default 0.0.0.0 (all interfaces); 127.0.0.1 for this machine only
   PORT                listen port; unset: port 80, or 8080 if 80 can't be bound
+  Shown in the "Stats for nerds" panel only, all optional:
+  REPORT_VIEWER_COMMIT, REPORT_VIEWER_BUILD_TIME  set by the Dockerfile from its build args; from source, the commit
+                      comes from git (with -dirty for uncommitted changes in this folder)
+  IMAGE_DIGEST        the image's repo digest, e.g. passed by docker run (it only exists after the push)
+  DEPLOYED_AT         when the container was deployed, e.g. $(date -u +%Y-%m-%dT%H:%M:%SZ) on docker run
 
 Usage:
   python3 report_viewer.py                                   # OAuth client from the default file
@@ -53,12 +62,18 @@ Usage:
 import base64
 import hashlib
 import http.cookies
+import ipaddress
 import json
 import os
+import platform
 import re
+import socket
+import subprocess  # nosec B404: only runs git with fixed arguments (local_git_commit)
 import sys
+import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -68,7 +83,12 @@ from cloud_storage import CloudStorage, CloudStorageError
 from google_sign_in import REDIRECT_PATH, GoogleSignIn, OAuthClient, SessionStore, SignedInUser, SignInError
 from report_catalog import group_reports, is_safe_report_path
 
-INDEX_HTML = Path(__file__).resolve().parent / 'static' / 'index.html'
+HERE = Path(__file__).resolve().parent
+INDEX_HTML = HERE / 'static' / 'index.html'
+# The release version, e.g. 1.0.2: one line, bumped with each image tag. Sent in every response's Server header.
+VERSION_FILE = HERE / 'VERSION'
+# A reverse proxy such as nginx replaces the Server header with its own, so the version also travels in this one.
+VERSION_HEADER = 'X-Report-Viewer-Version'
 # The browser-tab icon. Public like the page; an SVG, so it gets a CSP that blocks any script in it.
 FAVICON_SVG = INDEX_HTML.with_name('favicon.svg')
 FAVICON_CSP = "default-src 'none'; style-src 'unsafe-inline'"
@@ -108,6 +128,78 @@ SAFE_HOST = re.compile(r'^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[
 # finishes its request (slowloris) holds a server thread forever.
 REQUEST_TIMEOUT_SECONDS = 30
 _SCRIPT = re.compile(rb'<script>(.*?)</script>', re.DOTALL)
+# Header values a trusted proxy may send for the debug panel (X-Forwarded-TLS, X-Proxy-Software); others are dropped.
+_SAFE_TLS = re.compile(r'^[A-Za-z0-9.]{1,16}$')
+_SAFE_SOFTWARE = re.compile(r'^[A-Za-z0-9./ ()_-]{1,40}$')
+
+
+def read_version() -> str:
+    """The version in VERSION_FILE, or 'dev' if it is missing or empty."""
+    try:
+        return VERSION_FILE.read_text(encoding='utf-8').strip() or 'dev'
+    except OSError:
+        return 'dev'
+
+
+VERSION = read_version()
+
+
+def local_git_commit() -> str:
+    """This folder's short git commit, with -dirty if it has uncommitted changes; '' without git (e.g. the image)."""
+    def git(*args: str) -> str:
+        return subprocess.run(['git', *args], cwd=HERE, capture_output=True, text=True, timeout=5,  # nosec B603 B607
+                              check=True).stdout.strip()
+    try:
+        commit = git('rev-parse', '--short', 'HEAD')
+        return commit + ('-dirty' if git('status', '--porcelain', '--', '.') else '') if commit else ''
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def iso_utc(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+
+
+def is_trusted_proxy(address: str) -> bool:
+    """
+    True for a loopback or private address: nginx on the same host, reaching the container through Docker's bridge.
+    Only the debug panel reads the headers such a peer adds (X-Real-IP, X-Forwarded-TLS, ...); no access decision does,
+    so a forged value can at worst mislabel the visitor's own panel.
+    """
+    try:
+        return ipaddress.ip_address(address).is_private
+    except ValueError:
+        return False
+
+
+def valid_ip(value: str) -> str | None:
+    """value as a normalized IP address, or None if it isn't one."""
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class ServerInfo:
+    """Build and deployment details for the debug panel, read once at startup (see the module docstring)."""
+    version: str
+    commit: str
+    build_time: str
+    image_digest: str
+    deployed_at: str
+    hostname: str
+    started_at: float
+
+    @classmethod
+    def from_env(cls) -> 'ServerInfo':
+        return cls(version=VERSION,
+                   commit=os.environ.get('REPORT_VIEWER_COMMIT', '') or local_git_commit() or 'unknown',
+                   build_time=os.environ.get('REPORT_VIEWER_BUILD_TIME', ''),
+                   image_digest=os.environ.get('IMAGE_DIGEST', ''),
+                   deployed_at=os.environ.get('DEPLOYED_AT', ''),
+                   hostname=socket.gethostname(),
+                   started_at=time.time())
 
 
 def script_hashes(page: bytes) -> str:
@@ -161,13 +253,25 @@ class App:
     storage: CloudStorage
     sign_in: GoogleSignIn
     sessions: SessionStore
+    info: ServerInfo = field(default_factory=ServerInfo.from_env)
 
 
 class ReportViewerHandler(BaseHTTPRequestHandler):
     app: App = None
-    server_version = 'ReportViewer/beta'
-    sys_version = ''
+    server_version = f'ReportViewer/{VERSION}'
     timeout = REQUEST_TIMEOUT_SECONDS  # socket timeout of each connection (BaseHTTPRequestHandler)
+
+    def version_string(self) -> str:
+        """The Server header of every response, including to visitors who aren't signed in: ReportViewer/<version>."""
+        return self.server_version
+
+    def send_response(self, code, message=None):
+        """
+        Also sends X-Report-Viewer-Version on every response, error pages included. Behind nginx the Server header is
+        nginx's own (it replaces the app's), so this is the header that still shows the version to every visitor.
+        """
+        super().send_response(code, message)
+        self.send_header(VERSION_HEADER, VERSION)
 
     # ---- routing ---------------------------------------------------------------------------------------------
 
@@ -180,6 +284,8 @@ class ReportViewerHandler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, 'image/svg+xml', FAVICON_SVG.read_bytes(), {'Content-Security-Policy': FAVICON_CSP})
         elif url.path == '/api/reports':
             self._get_report_list()
+        elif url.path == '/api/debug':
+            self._get_debug_info()
         elif url.path.startswith('/reports/'):
             self._get_report(urllib.parse.unquote(url.path.removeprefix('/reports/')))
         elif url.path == '/auth/login':
@@ -229,6 +335,48 @@ class ReportViewerHandler(BaseHTTPRequestHandler):
                                     sign_in_link=status == HTTPStatus.UNAUTHORIZED)
             return
         self._send(HTTPStatus.OK, 'text/html; charset=utf-8', content, {'Content-Security-Policy': REPORT_CSP})
+
+    # ---- debug panel (signed-in users only) ------------------------------------------------------------------
+
+    def _get_debug_info(self):
+        user = self._signed_in_user()
+        if not user:
+            self._send_json(HTTPStatus.UNAUTHORIZED, {'error': 'Sign in with Google to see the debug information.',
+                                                      'sign_in_url': '/auth/login'})
+            return
+        self._send_json(HTTPStatus.OK, self.debug_info(user))
+
+    def debug_info(self, user: SignedInUser) -> dict:
+        """
+        What the "Stats for nerds" panel shows. Never secrets: no tokens, cookies or OAuth client details. With nginx
+        in front (a trusted peer, see is_trusted_proxy), its headers give the client's IP (X-Real-IP), the TLS
+        version (X-Forwarded-TLS) and its own name (X-Proxy-Software); see README.md.
+        """
+        info = self.app.info
+        proxy = self._proxy_header
+        client_ip = valid_ip(proxy('X-Real-IP'))
+        tls = proxy('X-Forwarded-TLS')
+        software = proxy('X-Proxy-Software')
+        behind_proxy = any(proxy(name) for name in ('X-Real-IP', 'X-Forwarded-Host', 'X-Forwarded-Proto',
+                                                    'X-Proxy-Software'))
+        return {
+            'build': {'version': info.version, 'commit': info.commit, 'build_time': info.build_time},
+            'deployment': {'image_digest': info.image_digest, 'deployed_at': info.deployed_at,
+                           'server_started': iso_utc(info.started_at), 'server_time': iso_utc(time.time())},
+            'server': {'software': f'Python {platform.python_version()} http.server',
+                       'proxy': (software if _SAFE_SOFTWARE.match(software) else 'reverse proxy') if behind_proxy
+                                else 'none',
+                       'hostname': info.hostname},
+            'client': {'ip': client_ip or self.client_address[0],
+                       'ip_source': 'X-Real-IP' if client_ip else 'TCP peer'},
+            'request': {'address': self._base_url() or '', 'tls': tls if _SAFE_TLS.match(tls) else ''},
+            'storage': f'gs://{self.app.bucket}/{self.app.prefix}',
+            'session': {'user': user.email, 'expires_at': iso_utc(user.expires_at)},
+        }
+
+    def _proxy_header(self, name: str) -> str:
+        """First value of header name when the request comes from a trusted proxy (is_trusted_proxy); else ''."""
+        return self._first_header_value(name) if is_trusted_proxy(self.client_address[0]) else ''
 
     def _send_storage_error_json(self, error: CloudStorageError, user: SignedInUser):
         status, message = self._storage_error_message(error, user)
@@ -446,7 +594,8 @@ def main():
     open_url = config.public_base_url or local_url
     redirect_uris = (f'{config.public_base_url}{REDIRECT_PATH}' if config.public_base_url else
                      f'<address in the browser>{REDIRECT_PATH}, e.g. {local_url}{REDIRECT_PATH}')
-    print(f'Report Viewer (beta) for gs://{config.bucket}/{config.prefix}<portfolio>/*.html\n'
+    info = ReportViewerHandler.app.info
+    print(f'Report Viewer {info.version} ({info.commit}) for gs://{config.bucket}/{config.prefix}<portfolio>/*.html\n'
           f'  listening on {config.host}:{port}; open {open_url}/\n'
           f'  OAuth redirect URI (must be authorized on the client): {redirect_uris}',
           file=sys.stderr)
