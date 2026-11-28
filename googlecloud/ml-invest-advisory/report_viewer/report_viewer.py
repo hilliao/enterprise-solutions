@@ -26,6 +26,7 @@ Routes:
   GET  /api/debug                   JSON for the page's "Stats for nerds" panel: build, server, network and session
                                     details (signed-in users only; see debug_info)
   GET  /reports/<portfolio>/<file>  one report's HTML
+  HEAD                              the same as GET without the body, except /auth/* (405: signing in has side effects)
 Every response carries the version in the VERSION file twice: Server: ReportViewer/<version>, and
 X-Report-Viewer-Version: <version>, which a reverse proxy such as nginx passes through (it replaces Server).
   GET  /auth/login                  starts Google sign-in; ?popup=1 for a popup window, whose callback page tells
@@ -260,6 +261,7 @@ class ReportViewerHandler(BaseHTTPRequestHandler):
     app: App = None
     server_version = f'ReportViewer/{VERSION}'
     timeout = REQUEST_TIMEOUT_SECONDS  # socket timeout of each connection (BaseHTTPRequestHandler)
+    _head_only = False  # True while answering a HEAD request: headers (with the GET's Content-Length) but no body
 
     def version_string(self) -> str:
         """The Server header of every response, including to visitors who aren't signed in: ReportViewer/<version>."""
@@ -294,6 +296,18 @@ class ReportViewerHandler(BaseHTTPRequestHandler):
             self._finish_sign_in(urllib.parse.parse_qs(url.query))
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {'error': f'Not found: {url.path}'})
+
+    def do_HEAD(self):
+        """GET without the body (for curl -I, uptime monitors). Sign-in routes refuse it, as they start sign-ins."""
+        if urllib.parse.urlsplit(self.path).path.startswith('/auth/'):
+            self._send(HTTPStatus.METHOD_NOT_ALLOWED, 'application/json',
+                       json.dumps({'error': 'Use GET or POST for /auth/*'}).encode(), {'Allow': 'GET, POST'})
+            return
+        self._head_only = True
+        try:
+            self.do_GET()
+        finally:
+            self._head_only = False
 
     def do_POST(self):
         if urllib.parse.urlsplit(self.path).path == '/auth/logout':
@@ -556,7 +570,8 @@ class ReportViewerHandler(BaseHTTPRequestHandler):
         for cookie in cookies:
             self.send_header('Set-Cookie', cookie)
         self.end_headers()
-        self.wfile.write(body)
+        if not self._head_only:
+            self.wfile.write(body)
 
 
 def bind_server(host: str, ports: tuple[int, ...]) -> ThreadingHTTPServer:

@@ -254,9 +254,33 @@ class ViewerHttpTest(unittest.TestCase):
                 self.assertEqual(f'ReportViewer/{version}', response.getheader('Server'))
                 self.assertEqual(version, response.getheader('X-Report-Viewer-Version'))
         # Also on a response the handler didn't build itself (here: 501 for an unsupported method).
-        response = self.request('HEAD', '/')[0]
+        response = self.request('PUT', '/')[0]
         self.assertEqual(501, response.status)
         self.assertEqual(version, response.getheader('X-Report-Viewer-Version'))
+
+    def test_head_gives_the_headers_of_get_without_a_body(self):
+        cookie = self.signed_in_cookie()
+        for path, status in (('/', 200), ('/favicon.svg', 200), ('/api/reports', 200), (f'/reports/{DAILY_YANG}', 200),
+                             ('/no-such-page', 404)):
+            with self.subTest(path=path):
+                got, got_body = self.request('GET', path, cookie=cookie)
+                head, head_body = self.request('HEAD', path, cookie=cookie)
+                self.assertEqual((status, b''), (head.status, head_body))
+                self.assertEqual(got.status, head.status)
+                self.assertEqual(str(len(got_body)), head.getheader('Content-Length'))
+                for name in ('Content-Type', 'Content-Security-Policy', 'X-Report-Viewer-Version'):
+                    self.assertEqual(got.getheader(name), head.getheader(name), name)
+
+    def test_head_without_a_session_is_401_and_sign_in_routes_refuse_it(self):
+        self.assertEqual(401, self.request('HEAD', '/api/reports')[0].status)
+        self.assertEqual(401, self.request('HEAD', f'/reports/{DAILY_YANG}')[0].status)
+        for path in ('/auth/login', '/auth/login?popup=1', '/auth/callback?state=x&code=y', '/auth/logout'):
+            with self.subTest(path=path):
+                response, _ = self.request('HEAD', path)
+                self.assertEqual(405, response.status)
+                self.assertEqual('GET, POST', response.getheader('Allow'))
+        self.assertEqual({}, self.sign_in._pending)  # no sign-in was started
+        self.assertEqual([], self.storage.tokens_used)
 
     def test_debug_info_requires_sign_in(self):
         response, body = self.request('GET', '/api/debug')
@@ -489,8 +513,8 @@ class ViewerHttpTest(unittest.TestCase):
         self.assertEqual(404, response.status)
         self.assertEqual('application/json', response.getheader('Content-Type'))
 
-    def test_only_get_and_post_are_served(self):
-        for method in ('PUT', 'DELETE', 'PATCH', 'OPTIONS', 'TRACE', 'HEAD'):
+    def test_only_get_head_and_post_are_served(self):
+        for method in ('PUT', 'DELETE', 'PATCH', 'OPTIONS', 'TRACE'):
             with self.subTest(method=method):
                 self.assertEqual(501, self.request(method, '/api/reports', cookie=self.signed_in_cookie())[0].status)
         self.assertEqual(404, self.request('POST', '/api/reports')[0].status)
