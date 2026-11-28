@@ -235,6 +235,85 @@ class ViewerHttpTest(unittest.TestCase):
                 self.assertEqual(400, self.request('GET', path, cookie=cookie)[0].status)
         self.assertEqual([], self.storage.tokens_used)
 
+    # ---- version header and the "Stats for nerds" panel (/api/debug) -------------------------------------------
+
+    def use_server_info(self, **overrides) -> report_viewer.ServerInfo:
+        info = report_viewer.ServerInfo(**{
+            'version': report_viewer.VERSION, 'commit': 'abc1234', 'build_time': '2026-11-28T15:02:00Z',
+            'image_digest': 'repo@sha256:96430b2c', 'deployed_at': '', 'hostname': 'container-1',
+            'started_at': time.time() - 120, **overrides})
+        report_viewer.ReportViewerHandler.app.info = info
+        return info
+
+    def test_every_response_names_the_exact_version_including_to_anonymous_visitors(self):
+        version = (report_viewer.HERE / 'VERSION').read_text().strip()
+        self.assertRegex(version, r'^\d+\.\d+\.\d+$')
+        for path in ('/', '/api/reports', '/no-such-page'):
+            with self.subTest(path=path):
+                response = self.request('GET', path)[0]
+                self.assertEqual(f'ReportViewer/{version}', response.getheader('Server'))
+                self.assertEqual(version, response.getheader('X-Report-Viewer-Version'))
+        # Also on a response the handler didn't build itself (here: 501 for an unsupported method).
+        response = self.request('HEAD', '/')[0]
+        self.assertEqual(501, response.status)
+        self.assertEqual(version, response.getheader('X-Report-Viewer-Version'))
+
+    def test_debug_info_requires_sign_in(self):
+        response, body = self.request('GET', '/api/debug')
+        self.assertEqual(401, response.status)
+        self.assertEqual('/auth/login', json.loads(body)['sign_in_url'])
+
+    def test_debug_info_shows_build_server_client_and_session_without_secrets(self):
+        self.use_server_info(deployed_at='2026-11-28T15:10:00Z')
+        response, body = self.request('GET', '/api/debug', cookie=self.signed_in_cookie(expires_in=600))
+        self.assertEqual(200, response.status)
+        self.assertEqual('no-store', response.getheader('Cache-Control'))
+        info = json.loads(body)
+        self.assertEqual({'version': report_viewer.VERSION, 'commit': 'abc1234',
+                          'build_time': '2026-11-28T15:02:00Z'}, info['build'])
+        self.assertEqual('repo@sha256:96430b2c', info['deployment']['image_digest'])
+        self.assertEqual('2026-11-28T15:10:00Z', info['deployment']['deployed_at'])
+        self.assertTrue(info['deployment']['server_started'].endswith('Z'))
+        self.assertTrue(info['server']['software'].startswith('Python 3.'))
+        self.assertEqual(('none', 'container-1'), (info['server']['proxy'], info['server']['hostname']))
+        self.assertNotIn('ip', info['server'])
+        self.assertEqual({'ip': '127.0.0.1', 'ip_source': 'TCP peer'}, info['client'])
+        self.assertEqual({'address': self.base_url, 'tls': ''}, info['request'])
+        self.assertEqual(f'gs://{BUCKET}/{PREFIX}', info['storage'])
+        self.assertEqual('hil@example.com', info['session']['user'])
+        self.assertNotIn(USER_TOKEN, body.decode())
+        self.assertNotIn('client-secret', body.decode())
+        self.assertEqual([], self.storage.tokens_used)  # no Cloud Storage call
+
+    def test_debug_info_reads_the_headers_of_nginx_in_front(self):
+        self.use_server_info()
+        headers = {'X-Real-IP': '203.0.113.24', 'X-Forwarded-TLS': 'TLSv1.3',
+                   'X-Proxy-Software': 'nginx', 'X-Forwarded-Proto': 'https',
+                   'X-Forwarded-Host': 'services.example'}
+        _, body = self.request('GET', '/api/debug', cookie=self.signed_in_cookie(), extra_headers=headers)
+        info = json.loads(body)
+        self.assertEqual({'ip': '203.0.113.24', 'ip_source': 'X-Real-IP'}, info['client'])
+        self.assertEqual('nginx', info['server']['proxy'])
+        self.assertEqual({'address': 'https://services.example', 'tls': 'TLSv1.3'}, info['request'])
+
+    def test_debug_info_drops_malformed_proxy_headers(self):
+        self.use_server_info()
+        headers = {'X-Real-IP': '<script>', 'X-Forwarded-TLS': 'TLS<b>', 'X-Proxy-Software': '<img src=x>'}
+        _, body = self.request('GET', '/api/debug', cookie=self.signed_in_cookie(), extra_headers=headers)
+        info = json.loads(body)
+        self.assertEqual({'ip': '127.0.0.1', 'ip_source': 'TCP peer'}, info['client'])
+        self.assertEqual('', info['request']['tls'])
+        self.assertEqual('reverse proxy', info['server']['proxy'])
+
+    def test_proxy_headers_from_an_untrusted_peer_are_ignored(self):
+        self.use_server_info()
+        with mock.patch.object(report_viewer, 'is_trusted_proxy', return_value=False):
+            _, body = self.request('GET', '/api/debug', cookie=self.signed_in_cookie(),
+                                   extra_headers={'X-Real-IP': '198.51.100.7', 'X-Proxy-Software': 'nginx'})
+        info = json.loads(body)
+        self.assertEqual({'ip': '127.0.0.1', 'ip_source': 'TCP peer'}, info['client'])
+        self.assertEqual('none', info['server']['proxy'])
+
     # ---- Google sign-in --------------------------------------------------------------------------------------
 
     def start_sign_in(self, path: str = '/auth/login') -> tuple[str, str]:
@@ -485,6 +564,34 @@ class ViewerHttpTest(unittest.TestCase):
     def test_server_closes_idle_connections_by_default(self):
         self.assertEqual(report_viewer.REQUEST_TIMEOUT_SECONDS, report_viewer.ReportViewerHandler.timeout)
         self.assertLessEqual(report_viewer.REQUEST_TIMEOUT_SECONDS, 60)
+
+
+class ServerInfoTest(unittest.TestCase):
+    def test_reads_the_build_and_deployment_settings(self):
+        env = {'REPORT_VIEWER_COMMIT': 'abc1234', 'REPORT_VIEWER_BUILD_TIME': '2026-11-28T15:02:00Z',
+               'IMAGE_DIGEST': 'repo@sha256:9643', 'DEPLOYED_AT': '2026-11-28T15:10:00Z'}
+        with mock.patch.dict(os.environ, env):
+            info = report_viewer.ServerInfo.from_env()
+        self.assertEqual((report_viewer.VERSION, 'abc1234', '2026-11-28T15:02:00Z', 'repo@sha256:9643',
+                          '2026-11-28T15:10:00Z'),
+                         (info.version, info.commit, info.build_time, info.image_digest, info.deployed_at))
+
+    def test_commit_comes_from_git_without_the_build_arg(self):
+        with mock.patch.dict(os.environ, {'REPORT_VIEWER_COMMIT': ''}), \
+                mock.patch.object(report_viewer, 'local_git_commit', return_value='def5678-dirty'):
+            info = report_viewer.ServerInfo.from_env()
+        self.assertEqual('def5678-dirty', info.commit)
+        with mock.patch.dict(os.environ, {'REPORT_VIEWER_COMMIT': ''}), \
+                mock.patch.object(report_viewer, 'local_git_commit', return_value=''):
+            self.assertEqual('unknown', report_viewer.ServerInfo.from_env().commit)
+
+    def test_only_loopback_and_private_peers_are_trusted_proxies(self):
+        for address in ('127.0.0.1', '172.17.0.1', '10.0.0.5', '::1'):
+            with self.subTest(address=address):
+                self.assertTrue(report_viewer.is_trusted_proxy(address))
+        for address in ('8.8.8.8', '129.146.242.93', 'garbage', ''):
+            with self.subTest(address=address):
+                self.assertFalse(report_viewer.is_trusted_proxy(address))
 
 
 class SignInUnitTest(unittest.TestCase):

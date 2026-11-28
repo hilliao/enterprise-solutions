@@ -171,6 +171,33 @@
     }
     .sign-in .link-button:hover { color: var(--surface); opacity: 0.9; }
 
+    /* "Stats for nerds" (Shift+D or the ⓘ button): a see-through panel over the top-left of the report, like
+       YouTube's. Dark in both themes, so it reads the same over any report. */
+    .nerd-stats {
+      position: fixed;
+      top: 64px;
+      left: 16px;
+      z-index: 10;
+      width: min(38em, calc(100vw - 32px));
+      max-height: calc(100vh - 80px);
+      overflow: auto;
+      padding: 6px 12px 10px;
+      border-radius: 6px;
+      background: rgba(10, 12, 16, 0.8);
+      color: #f1f3f5;
+      -webkit-backdrop-filter: blur(2px);
+      backdrop-filter: blur(2px);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+      font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .nerd-stats-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+    .nerd-stats-head strong { flex: 1; font: 600 12px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    .nerd-stats button { padding: 0 8px; color: #f1f3f5; background: transparent; border-color: rgba(255, 255, 255, 0.35); font-size: 12px; }
+    .nerd-stats button:hover { color: #fff; border-color: #fff; }
+    .nerd-stats table { width: 100%; border-collapse: collapse; }
+    .nerd-stats th { padding: 1px 12px 1px 0; color: #c3cad4; font-weight: 600; text-align: right; vertical-align: top; white-space: nowrap; }
+    .nerd-stats td { padding: 1px 0; overflow-wrap: anywhere; }
+
     /* Phones (e.g. iPhone 13 at 390px, Galaxy S26 at ~412px): one row per tab list that scrolls sideways, as nine
        wrapped report tabs would take a third of the screen. An edge fades out while more tabs lie beyond it
        (.more-left / .more-right, set by updateOverflowCues()), and the mouse wheel scrolls the row too. */
@@ -201,6 +228,7 @@
         -webkit-mask-image: linear-gradient(to right, transparent, #000 40px, #000 calc(100% - 40px), transparent);
         mask-image: linear-gradient(to right, transparent, #000 40px, #000 calc(100% - 40px), transparent);
       }
+      .nerd-stats { top: 52px; left: 8px; width: calc(100vw - 16px); font-size: 11px; }
       .meta { padding: 6px 12px; }
       .meta .file { font-size: 11px; }
       .meta .actions { margin-left: 0; }
@@ -221,10 +249,21 @@
     <span class="spacer"></span>
     <span class="user" id="user" hidden>
       <span id="user-email"></span>
+      <!-- Phones hide the label (.user span), leaving the ⓘ. -->
+      <button type="button" id="nerd-stats-button" title="Stats for nerds (Shift+D)" aria-label="Stats for nerds"
+              aria-controls="nerd-stats" aria-expanded="false">ⓘ<span> Stats for nerds</span></button>
       <form method="post" action="/auth/logout"><button type="submit">Sign out</button></form>
     </span>
     <button type="button" id="refresh" title="List the reports in Cloud Storage again">Refresh list</button>
   </header>
+  <aside class="nerd-stats" id="nerd-stats" aria-label="Stats for nerds" hidden>
+    <div class="nerd-stats-head">
+      <strong>Stats for nerds</strong>
+      <button type="button" id="nerd-stats-copy" title="Copy these values as text, e.g. for a bug report">Copy</button>
+      <button type="button" id="nerd-stats-close" title="Close (Esc)" aria-label="Close">✕</button>
+    </div>
+    <table><tbody id="nerd-stats-rows"></tbody></table>
+  </aside>
   <section class="sign-in" id="sign-in" hidden>
     <h2 id="sign-in-title">Sign in to view the reports</h2>
     <p id="sign-in-text">Use a Google account that can read the reports in Cloud Storage.</p>
@@ -251,6 +290,8 @@
     const STALE_HOURS = 24;
     const state = { groups: [], portfolio: null, file: null };
     const frames = new Map(); // report file -> iframe, kept so switching back to a tab is instant
+    const timings = { list: null, frames: new Map() }; // ms of the last /api/reports call; report file -> load ms
+    const nerdStats = { timer: null, server: null, fetchedAt: 0, error: '' }; // the panel's /api/debug data
     const $ = (id) => document.getElementById(id);
 
     function reportsOf(portfolio) {
@@ -380,9 +421,13 @@
         frame.sandbox = 'allow-same-origin allow-popups allow-popups-to-escape-sandbox ' +
                         'allow-top-navigation-by-user-activation';
         frame.addEventListener('load', () => {
+          timings.frames.set(report.file, Math.round(performance.now() - Number(frame.dataset.requested)));
+          // Keys pressed while a report has focus go to its document, not this one: listen there too.
+          try { frame.contentDocument.addEventListener('keydown', onNerdStatsKey); } catch (error) { /* no access */ }
           if (sessionEndedIn(frame)) showSessionEnded();
           else openExternalLinksInNewTab(frame);
         });
+        frame.dataset.requested = performance.now();
         frame.src = `/reports/${report.file.split('/').map(encodeURIComponent).join('/')}`;
         frames.set(report.file, frame);
         $('viewer').append(frame);
@@ -451,6 +496,7 @@
       $('sign-in').hidden = signedIn;
       $('user').hidden = !email;
       $('user-email').textContent = email || '';
+      if (!email) toggleNerdStats(false); // the panel is for signed-in users
       if (signedIn) return;
       $('meta').hidden = true;
       $('sign-in-title').textContent = title;
@@ -464,8 +510,10 @@
       const status = $('status');
       status.className = 'status';
       try {
+        const started = performance.now();
         const response = await fetch('/api/reports', { cache: 'no-store', credentials: 'same-origin' });
         const body = await response.json();
+        timings.list = Math.round(performance.now() - started);
         if (response.status === 401) {
           if (signedInBefore) showSessionEnded();
           else showSignedIn(false, null, 'Sign in to view the reports',
@@ -532,7 +580,124 @@
     $('refresh').addEventListener('click', loadReports);
     $('reload').addEventListener('click', () => {
       const frame = frames.get(state.file);
-      if (frame) frame.src = frame.src;
+      if (frame) {
+        frame.dataset.requested = performance.now();
+        frame.src = frame.src;
+      }
+    });
+
+    // ---- Stats for nerds: build, server, network and session details for bug reports (signed-in users) --------
+    // The server part comes from /api/debug, fetched on opening and every 10 s; the rest is measured here. The panel
+    // redraws every second, so the uptime and the session countdown tick. Durations use the server's clock.
+    function duration(seconds) {
+      const total = Math.max(0, Math.round(seconds));
+      const days = Math.floor(total / 86400), hours = Math.floor(total % 86400 / 3600);
+      const minutes = Math.floor(total % 3600 / 60), secs = total % 60;
+      if (days) return `${days} d ${hours} h`;
+      if (hours) return `${hours} h ${minutes} min`;
+      return `${minutes}:${String(secs).padStart(2, '0')}`;
+    }
+    const localTime = (iso) => (Number.isNaN(Date.parse(iso)) ? iso : new Date(iso).toLocaleString());
+    const ms = (value) => (value == null ? '—' : `${value} ms`);
+
+    function nerdStatsRows() {
+      const server = nerdStats.server;
+      const rows = [];
+      if (server) {
+        const now = Date.parse(server.deployment.server_time) + (Date.now() - nerdStats.fetchedAt);
+        const { build, deployment, client, request, session } = server;
+        const left = (Date.parse(session.expires_at) - now) / 1000;
+        rows.push(['Version / Commit', `${build.version} / ${build.commit}`],
+                  ['Built', build.build_time ? localTime(build.build_time) : '— (running from source, or no BUILD_TIME)'],
+                  ['Image digest', deployment.image_digest || '—']);
+        if (deployment.deployed_at) rows.push(['Deployed', localTime(deployment.deployed_at)]);
+        rows.push(['Server started', `${localTime(deployment.server_started)} (up ${duration((now - Date.parse(deployment.server_started)) / 1000)})`],
+                  ['Server software', server.server.proxy === 'none' ? server.server.software
+                                      : `${server.server.proxy} → ${server.server.software}`],
+                  ['Server host', server.server.hostname],
+                  ['Client IP', `${client.ip} (${client.ip_source})`],
+                  ['Address / TLS', [request.address, request.tls].filter(Boolean).join(' · ')],
+                  ['Bucket', server.storage],
+                  ['Session', `${session.user} · ${left > 0 ? `expires in ${duration(left)}` : 'ended'}`]);
+      } else {
+        rows.push(['Server', nerdStats.error || 'Loading…']);
+      }
+      const found = findReport(state.file);
+      rows.push(['Report', found ? `${found.report.file} · ${(found.report.size / 1024).toFixed(0)} KB` : '—'],
+                ['Latency', `/api/reports ${ms(timings.list)} · report ${ms(timings.frames.get(state.file))}`],
+                ['Viewport / DPR', `${innerWidth}×${innerHeight} @${devicePixelRatio} · ` +
+                                   `${matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'} theme`],
+                ['Time zone', Intl.DateTimeFormat().resolvedOptions().timeZone]);
+      const connection = navigator.connection; // Chromium only
+      if (connection && connection.effectiveType) {
+        rows.push(['Connection', [connection.effectiveType, connection.downlink && `${connection.downlink} Mbps`,
+                                  connection.rtt && `${connection.rtt} ms RTT`].filter(Boolean).join(' · ')]);
+      }
+      return rows;
+    }
+
+    function renderNerdStats() {
+      $('nerd-stats-rows').replaceChildren(...nerdStatsRows().map(([name, value]) => {
+        const row = document.createElement('tr');
+        const header = document.createElement('th');
+        header.scope = 'row';
+        header.textContent = name;
+        const cell = document.createElement('td');
+        cell.textContent = value;
+        row.append(header, cell);
+        return row;
+      }));
+    }
+
+    async function fetchNerdStats() {
+      try {
+        const response = await fetch('/api/debug', { cache: 'no-store', credentials: 'same-origin' });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+        Object.assign(nerdStats, { server: body, fetchedAt: Date.now(), error: '' });
+      } catch (error) {
+        Object.assign(nerdStats, { server: null, error: `Could not load: ${error.message}` });
+      }
+      if (!$('nerd-stats').hidden) renderNerdStats();
+    }
+
+    function toggleNerdStats(open = $('nerd-stats').hidden) {
+      if (open && $('user').hidden) return; // signed-in users only
+      $('nerd-stats').hidden = !open;
+      $('nerd-stats-button').setAttribute('aria-expanded', String(open));
+      clearInterval(nerdStats.timer);
+      if (!open) return;
+      renderNerdStats();
+      fetchNerdStats();
+      let ticks = 0;
+      nerdStats.timer = setInterval(() => (++ticks % 10 ? renderNerdStats() : fetchNerdStats()), 1000);
+    }
+
+    // Shift+D opens and closes the panel, Esc closes it; not while typing in a field.
+    function onNerdStatsKey(event) {
+      if (event.key === 'Escape' && !$('nerd-stats').hidden) {
+        toggleNerdStats(false);
+        return;
+      }
+      if (event.key !== 'D' || !event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
+      const target = event.target;
+      if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
+      event.preventDefault();
+      toggleNerdStats();
+    }
+
+    document.addEventListener('keydown', onNerdStatsKey);
+    $('nerd-stats-button').addEventListener('click', () => toggleNerdStats());
+    $('nerd-stats-close').addEventListener('click', () => toggleNerdStats(false));
+    $('nerd-stats-copy').addEventListener('click', async () => {
+      const button = $('nerd-stats-copy');
+      try {
+        await navigator.clipboard.writeText(nerdStatsRows().map(([name, value]) => `${name}: ${value}`).join('\n'));
+        button.textContent = 'Copied';
+      } catch (error) {
+        button.textContent = 'Copy failed';
+      }
+      setTimeout(() => { button.textContent = 'Copy'; }, 1500);
     });
     window.addEventListener('hashchange', () => {
       const file = decodeURIComponent(location.hash.slice(1));

@@ -1,4 +1,4 @@
-# Report Viewer (beta) container image. Standard-library Python only, so there is nothing to pip install.
+# Report Viewer container image. Standard-library Python only, so there is nothing to pip install.
 #
 # The image contains NO secrets: the Google OAuth client JSON is mounted at run time, never copied in. Sign-in is
 # required to see any report, and each visitor's own Google account must be able to read the bucket.
@@ -10,8 +10,19 @@
 #    report_viewer.py`, and Google can take a few minutes to apply the change:
 #        http://localhost:8081/auth/callback
 #
-# 2. Build (from the report_viewer/ folder):
-#        docker build -t us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.1 .
+# 2. Build (from the report_viewer/ folder). Bump VERSION first: the image tag, the Server header and the "Stats for
+#    nerds" panel all read it. The build args only feed the panel and the image labels; without them the panel shows
+#    "unknown" for the commit and "—" for the build time.
+#    --pull picks up the base image's latest security fixes.
+#
+#        VERSION=$(cat VERSION)
+#        docker build --pull --build-arg VERSION="$VERSION" \
+#          --build-arg GIT_COMMIT="$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- . || echo -dirty)" \
+#          --build-arg BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+#          -t us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:$VERSION .
+#
+#    Push with the gcloud configuration that can write to Artifact Registry, e.g.:
+#        CLOUDSDK_ACTIVE_CONFIG_NAME=hilliao docker push us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:$VERSION
 #
 # 3. Run, mounting the OAuth client JSON from the Docker host's file system (on the server that runs the container,
 #    or on this machine). The file stays on the host and is bind-mounted read-only into the container at
@@ -30,7 +41,11 @@
 #          --read-only --cap-drop ALL --security-opt no-new-privileges \
 #          -p 127.0.0.1:8081:8081 \
 #          -v /etc/report-viewer/client_secret.json:/run/secrets/client_secret.json:ro \
-#          us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.1
+#          -e DEPLOYED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+#          -e IMAGE_DIGEST="$(docker inspect --format '{{index .RepoDigests 0}}' us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.2)" \
+#          us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.2
+#
+#    The two -e lines are optional and only feed the "Stats for nerds" panel (see README.md).
 #
 #    -p 127.0.0.1:8081:8081 keeps the port reachable from the host only; a TLS reverse proxy on the host (Caddy,
 #    nginx) forwards https://<your domain> to it. The proxy must pass the original Host header (or set
@@ -50,7 +65,7 @@
 # Optional settings, as extra `-e NAME=value` flags on docker run: GCS_BUCKET, GCS_PREFIX, PUBLIC_BASE_URL (see
 # report_viewer.py). PUBLIC_BASE_URL is unset by default; set it only to pin sign-in to that one address.
 # Run the unit tests inside the image with:
-#        docker run --rm --entrypoint python us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.1 -m unittest test_report_viewer.py
+#        docker run --rm --entrypoint python us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.2 -m unittest test_report_viewer.py
 # ----------------------------------------------------------------------------------------------------------------
 
 FROM python:3.12-slim
@@ -70,6 +85,17 @@ RUN useradd --system --uid 10001 --no-create-home viewer
 WORKDIR /app
 COPY --chown=viewer report_viewer.py google_sign_in.py cloud_storage.py report_catalog.py test_report_viewer.py ./
 COPY --chown=viewer static ./static
+COPY --chown=viewer VERSION ./
+
+# Build details for the "Stats for nerds" panel and the image labels (see step 2 above). Last, so a new commit or
+# build time doesn't invalidate the cached layers above.
+ARG VERSION=
+ARG GIT_COMMIT=
+ARG BUILD_TIME=
+LABEL org.opencontainers.image.title="Report Viewer" \
+      org.opencontainers.image.version="$VERSION" \
+      org.opencontainers.image.revision="$GIT_COMMIT" \
+      org.opencontainers.image.created="$BUILD_TIME"
 
 # Container defaults (override with docker run -e):
 #   HOST=0.0.0.0  accept connections through the published port; restrict who can reach it with -p 127.0.0.1:...
@@ -77,7 +103,9 @@ COPY --chown=viewer static ./static
 #   OAUTH_CLIENT_FILE  where the OAuth client JSON is mounted
 ENV HOST=0.0.0.0 \
     PORT=8081 \
-    OAUTH_CLIENT_FILE=/run/secrets/client_secret.json
+    OAUTH_CLIENT_FILE=/run/secrets/client_secret.json \
+    REPORT_VIEWER_COMMIT="$GIT_COMMIT" \
+    REPORT_VIEWER_BUILD_TIME="$BUILD_TIME"
 
 USER viewer
 EXPOSE 8081
