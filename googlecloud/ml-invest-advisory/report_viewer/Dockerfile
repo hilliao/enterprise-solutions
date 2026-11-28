@@ -42,8 +42,8 @@
 #          -p 127.0.0.1:8081:8081 \
 #          -v /etc/report-viewer/client_secret.json:/run/secrets/client_secret.json:ro \
 #          -e DEPLOYED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-#          -e IMAGE_DIGEST="$(docker inspect --format '{{index .RepoDigests 0}}' us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.2)" \
-#          us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.2
+#          -e IMAGE_DIGEST="$(docker inspect --format '{{index .RepoDigests 0}}' us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.3)" \
+#          us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.3
 #
 #    The two -e lines are optional and only feed the "Stats for nerds" panel (see README.md).
 #
@@ -65,7 +65,7 @@
 # Optional settings, as extra `-e NAME=value` flags on docker run: GCS_BUCKET, GCS_PREFIX, PUBLIC_BASE_URL (see
 # report_viewer.py). PUBLIC_BASE_URL is unset by default; set it only to pin sign-in to that one address.
 # Run the unit tests inside the image with:
-#        docker run --rm --entrypoint python us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.2 -m unittest test_report_viewer.py
+#        docker run --rm --entrypoint python us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.3 -m unittest test_report_viewer.py
 # ----------------------------------------------------------------------------------------------------------------
 
 FROM python:3.12-slim

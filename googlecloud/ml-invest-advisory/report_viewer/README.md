@@ -104,6 +104,8 @@ browser ──► report_viewer.py ──(the visitor's own access token)──�
               /auth/logout                  POST: ends the session and revokes the token
 ```
 
+`HEAD` works like `GET` without the body (`curl -I`, uptime monitors), except on `/auth/*`, which answers 405.
+
 | File                                 | What it does                                                           |
 |--------------------------------------|------------------------------------------------------------------------|
 | [report_viewer.py](report_viewer.py) | Entry point: configuration, HTTP routes, access checks, responses      |
@@ -112,7 +114,7 @@ browser ──► report_viewer.py ──(the visitor's own access token)──�
 | [report_catalog.py](report_catalog.py) | Groups report file names into portfolio and report tabs              |
 | [static/index.html](static/index.html) | The tab UI                                                           |
 | [static/favicon.svg](static/favicon.svg) | The browser-tab icon (a multicolored zigzag line chart)            |
-| [VERSION](VERSION)                   | The release version, e.g. `1.0.2`: the image tag, the `Server` header and the panel all use it |
+| [VERSION](VERSION)                   | The release version, e.g. `1.0.3`: the image tag, the `Server` header and the panel all use it |
 
 Why not `<iframe>` the `storage.cloud.google.com` URLs directly? Those responses send
 `x-frame-options: SAMEORIGIN`, and their login relies on third-party cookies inside an iframe, which browsers
@@ -151,7 +153,7 @@ The Cloud Storage JSON API must be enabled in that project. It is enabled by def
 cd report_viewer
 python3 report_viewer.py     # reads the OAuth client from the default file above
 # Cannot listen on 0.0.0.0:80 (Permission denied); trying port 8080
-# Report Viewer 1.0.2 (276058a) for gs://hil-financial-services-smart-invest/reports/<portfolio>/*.html
+# Report Viewer 1.0.3 (8542b9d) for gs://hil-financial-services-smart-invest/reports/<portfolio>/*.html
 #   listening on 0.0.0.0:8080; open http://localhost:8080/
 #   OAuth redirect URI (must be authorized on the client): http://localhost:8080/auth/callback
 ```
@@ -222,7 +224,7 @@ docker run -d --name report-viewer --restart unless-stopped --read-only --cap-dr
   --security-opt no-new-privileges -p 127.0.0.1:8081:8081 \
   -v /etc/report-viewer/client_secret.json:/run/secrets/client_secret.json:ro \
   -e DEPLOYED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.2
+  us-central1-docker.pkg.dev/todo-ae9c2/googlecloud-fr/report-viewer:1.0.3
 ```
 
 - **Version:** bump [VERSION](VERSION) for each new image tag. The build args only feed the
@@ -339,7 +341,8 @@ If a new `--site` of `fetch-news.sh` needs special capitalization (like `CNBC`),
   from [VERSION](VERSION), on purpose, so a deployment can be identified from outside: `Server: ReportViewer/<version>`
   and `X-Report-Viewer-Version: <version>`. nginx replaces the `Server` header with its own, so behind it only
   `X-Report-Viewer-Version` shows: `curl -s -D - -o /dev/null https://services.googlecloud.fr/ | grep -i version`.
-  It names the release only, not the Python version.
+  It names the release only, not the Python version. To hide nginx's own version too, set `server_tokens off;` in
+  the `http {}` block of `/etc/nginx/nginx.conf` (Ubuntu ships `server_tokens build;` there).
 - **Stats for nerds**: `/api/debug` needs a session and returns no secrets. Its proxy headers (`X-Real-IP`,
   `X-Forwarded-TLS`, `X-Proxy-Software`) are read only from loopback or private peers and must
   parse as an IP address or a short plain string. They are only displayed, never used for access decisions, so a
@@ -366,6 +369,7 @@ Cloud Storage and Google's OAuth endpoints are faked. The tests cover:
 - sign-out (POST only, revokes the token)
 - slow and idle clients, the pending sign-in cap, and session purging
 - the OAuth client configuration and the port fallback
+- `HEAD` giving `GET`'s headers with no body, and refusing `/auth/*` without starting a sign-in
 - the exact version in every response's `Server` and `X-Report-Viewer-Version` headers; `/api/debug` needing a session, its fields, no secrets in it, the
   nginx headers, and malformed or untrusted proxy headers being ignored
 
